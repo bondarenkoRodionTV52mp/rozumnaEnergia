@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useRef,
   useState,
 } from "react";
 
@@ -18,6 +19,7 @@ import type {
   ControlHistoryPoint,
   MpcForecastPoint,
   SystemSettings,
+  ControlMode,
 } from "../types";
 
 
@@ -28,31 +30,97 @@ const FORECAST_UPDATE_INTERVAL = 10000;
 const DEFAULT_HISTORY_HOURS = 1;
 
 
-// Максимальна кількість локальних точок OFF.
-// Потрібна тільки для того, щоб локальний масив не зростав безмежно.
-const MAX_LOCAL_OFF_POINTS = 1000;
+function applySettingsToStatus(
+  status: ClimateStatus,
+  settings: SystemSettings
+): ClimateStatus {
+  const next = { ...status, ...settings };
+
+  // Якщо система вимкнена — обидва пристрої зупинені
+  if (!next.system_enabled) {
+    next.heating_signal = 0;
+    next.cooling_signal = 0;
+    next.hvac_signal = 0;
+    next.control_signal_percent = 0;
+    next.active_device = null;
+
+    return next;
+  }
+
+  // Заборонене нагрівання
+  if (!next.heating_enabled) {
+    next.heating_signal = 0;
+
+    // Додатний HVAC-сигнал відповідає нагріванню
+    if (next.hvac_signal > 0) {
+      next.hvac_signal = 0;
+    }
+  }
+
+  // Заборонене охолодження
+  if (!next.cooling_enabled) {
+    next.cooling_signal = 0;
+
+    // Від'ємний HVAC-сигнал відповідає охолодженню
+    if (next.hvac_signal < 0) {
+      next.hvac_signal = 0;
+    }
+  }
+
+  const heatingActive =
+    next.heating_enabled && next.heating_signal > 0.001;
+
+  const coolingActive =
+    next.cooling_enabled && next.cooling_signal > 0.001;
+
+  if (heatingActive) {
+    next.control_signal_percent = Math.round(
+      next.heating_signal * 100
+    );
+  } else if (coolingActive) {
+    next.control_signal_percent = Math.round(
+      next.cooling_signal * 100
+    );
+  } else {
+    next.control_signal_percent = 0;
+    next.active_device = null;
+  }
+
+  return next;
+}
 
 
 export function useClimateControl() {
   // Поточний стан системи
   const [status, setStatus] = useState<ClimateStatus | null>(null);
 
+  // Поточна потужність нагрівача у відсотках
+  const heatingPercent =
+    status?.system_enabled && status?.heating_enabled
+      ? Math.round(
+          Math.min(1, Math.max(0, status.heating_signal ?? 0)) * 100
+        )
+      : 0;
+
+  // Поточна потужність кондиціонера у відсотках
+  const coolingPercent =
+    status?.system_enabled && status?.cooling_enabled
+      ? Math.round(
+          Math.min(1, Math.max(0, status.cooling_signal ?? 0)) * 100
+        )
+      : 0;
+
   // Історія температури
   const [temperatureHistory, setTemperatureHistory] = useState<
     TemperatureHistoryPoint[]
   >([]);
 
-  // Історія керування з backend
+  // Історія керування
   const [controlHistory, setControlHistory] = useState<
     ControlHistoryPoint[]
   >([]);
 
-  // Локальні точки керування під час OFF
-  const [localOffControlHistory, setLocalOffControlHistory] = useState<
-    ControlHistoryPoint[]
-  >([]);
-
-  // Прогноз температури від MPC
+  // Прогноз температури MPC
   const [mpcForecast, setMpcForecast] = useState<
     MpcForecastPoint[]
   >([]);
@@ -68,100 +136,78 @@ export function useClimateControl() {
   // Помилка API
   const [error, setError] = useState<string | null>(null);
 
-
-  // Додавання локальної точки 0% при вимкненій системі
-  const addLocalOffPoint = useCallback(
-    (currentStatus: ClimateStatus) => {
-      // Поки система увімкнена — нічого не додаємо
-      if (
-        currentStatus.system_enabled ||
-        !currentStatus.last_update
-      ) {
-        return;
-      }
-
-      const newPoint: ControlHistoryPoint = {
-        time: currentStatus.last_update,
-        heater_power: 0,
-        temperature: currentStatus.temperature ?? 0,
-        target_temperature: currentStatus.target_temperature,
-      };
-
-      setLocalOffControlHistory((previous) => {
-        // Не додаємо повторно ту саму часову точку
-        const lastPoint = previous[previous.length - 1];
-
-        if (lastPoint?.time === newPoint.time) {
-          return previous;
-        }
-
-        const updated = [
-          ...previous,
-          newPoint,
-        ];
-
-        // Захист від надмірного накопичення точок
-        return updated.slice(-MAX_LOCAL_OFF_POINTS);
-      });
-    },
-    []
-  );
-
-
-  // Повна історія для відображення на графіку
-  //
-  // Об'єднуємо:
-  // 1. реальні дані з backend
-  // 2. локальні точки 0% під час OFF
-  const displayedControlHistory = [
-    ...controlHistory,
-    ...localOffControlHistory,
-  ]
-    .sort(
-      (a, b) =>
-        new Date(a.time).getTime() -
-        new Date(b.time).getTime()
-    )
-    .filter((point, index, array) => {
-      // При однаковому timestamp залишаємо тільки останню точку
-      return (
-        index === 0 ||
-        point.time !== array[index - 1].time
-      );
-    });
+  // Захист від застарілих відповідей API
+  const statusRequestId = useRef(0);
+  const settingsUpdateInProgress = useRef(false);
 
 
   // Оновлення поточного статусу
   const refreshStatus = useCallback(async () => {
-    const data = await getStatus();
+    // Не оновлюємо статус під час зміни налаштувань
+    if (settingsUpdateInProgress.current) {
+      return;
+    }
 
-    setStatus(data);
+    const requestId = ++statusRequestId.current;
 
-    // Якщо система OFF — додаємо точку 0%
-    addLocalOffPoint(data);
-  }, [addLocalOffPoint]);
+    try {
+      const data = await getStatus();
+
+      // Ігноруємо відповідь старого запиту
+      if (
+        requestId === statusRequestId.current &&
+        !settingsUpdateInProgress.current
+      ) {
+        setStatus(applySettingsToStatus(data, data));
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Не вдалося отримати поточний стан системи."
+      );
+
+      throw err;
+    }
+  }, []);
 
 
   // Оновлення історії
   const refreshHistory = useCallback(async () => {
-    const [
-      temperatureData,
-      controlData,
-    ] = await Promise.all([
-      getTemperatureHistory(historyHours),
-      getControlHistory(historyHours),
-    ]);
+    try {
+      const [temperatureData, controlData] = await Promise.all([
+        getTemperatureHistory(historyHours),
+        getControlHistory(historyHours),
+      ]);
 
-    setTemperatureHistory(temperatureData);
-    setControlHistory(controlData);
+      setTemperatureHistory(temperatureData);
+      setControlHistory(controlData);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Не вдалося отримати історію вимірювань."
+      );
+
+      throw err;
+    }
   }, [historyHours]);
 
 
   // Оновлення прогнозу MPC
   const refreshForecast = useCallback(async () => {
-    const data = await getMpcForecast();
+    try {
+      const data = await getMpcForecast();
+      setMpcForecast(data);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Не вдалося отримати прогноз MPC."
+      );
 
-    setMpcForecast(data);
+      throw err;
+    }
   }, []);
 
 
@@ -199,10 +245,7 @@ export function useClimateControl() {
 
     const interval = window.setInterval(() => {
       refreshStatus().catch((err) => {
-        console.error(
-          "Status update error:",
-          err
-        );
+        console.error("Status update error:", err);
       });
     }, STATUS_UPDATE_INTERVAL);
 
@@ -219,10 +262,7 @@ export function useClimateControl() {
   useEffect(() => {
     const interval = window.setInterval(() => {
       refreshHistory().catch((err) => {
-        console.error(
-          "History update error:",
-          err
-        );
+        console.error("History update error:", err);
       });
     }, HISTORY_UPDATE_INTERVAL);
 
@@ -236,10 +276,7 @@ export function useClimateControl() {
   useEffect(() => {
     const interval = window.setInterval(() => {
       refreshForecast().catch((err) => {
-        console.error(
-          "Forecast update error:",
-          err
-        );
+        console.error("Forecast update error:", err);
       });
     }, FORECAST_UPDATE_INTERVAL);
 
@@ -265,13 +302,8 @@ export function useClimateControl() {
           getControlHistory(hours),
         ]);
 
-        setTemperatureHistory(
-          temperatureData
-        );
-
-        setControlHistory(
-          controlData
-        );
+        setTemperatureHistory(temperatureData);
+        setControlHistory(controlData);
       } catch (err) {
         const message =
           err instanceof Error
@@ -288,96 +320,121 @@ export function useClimateControl() {
   // Зміна налаштувань системи
   const changeSettings = useCallback(
     async (settings: SystemSettings) => {
+      settingsUpdateInProgress.current = true;
+      statusRequestId.current += 1;
+
+      setError(null);
+
+      // Миттєво оновлюємо UI, не чекаючи відповіді сервера
+      setStatus((current) =>
+        current ? applySettingsToStatus(current, settings) : current
+      );
+
       try {
-        setError(null);
+        const data = await updateSettings(settings);
 
-        const data =
-          await updateSettings(settings);
+        // Не дозволяємо старим сигналам повернутися після PATCH
+        setStatus((current) =>
+          applySettingsToStatus(
+            current ? { ...current, ...data } : data,
+            settings
+          )
+        );
 
-        // Одразу оновлюємо стан у UI
-        setStatus(data);
-
-        // Якщо система вимкнена —
-        // одразу додаємо точку 0%
-        addLocalOffPoint(data);
-
-        // Після зміни режиму оновлюємо прогноз
-        await refreshForecast();
+        return data;
       } catch (err) {
-        const message =
+        setError(
           err instanceof Error
             ? err.message
-            : "Не вдалося змінити налаштування";
+            : "Не вдалося змінити налаштування системи."
+        );
 
-        setError(message);
+        // Якщо запит не вдався — повертаємо фактичний стан сервера
+        try {
+          const actualStatus = await getStatus();
+          setStatus(actualStatus);
+        } catch {
+          // Основна помилка вже відображається в UI
+        }
 
         throw err;
+      } finally {
+        settingsUpdateInProgress.current = false;
       }
     },
-    [
-      addLocalOffPoint,
-      refreshForecast,
-    ]
+    []
   );
 
 
   // Увімкнення / вимкнення системи
   const setSystemEnabled = useCallback(
     async (enabled: boolean) => {
-      if (!status) {
-        return;
-      }
-
-      await changeSettings({
-        target_temperature:
-          status.target_temperature,
-
+      return changeSettings({
         system_enabled: enabled,
       });
     },
-    [
-      status,
-      changeSettings,
-    ]
+    [changeSettings]
   );
 
 
-  // Зміна уставки
+  // Зміна уставки температури
   const setTargetTemperature = useCallback(
     async (temperature: number) => {
-      if (!status) {
-        return;
-      }
-
-      await changeSettings({
-        target_temperature: temperature,
-
-        system_enabled:
-          status.system_enabled,
+      return changeSettings({
+        temperature_setpoint: temperature,
       });
     },
-    [
-      status,
-      changeSettings,
-    ]
+    [changeSettings]
   );
 
+
+  // Зміна режиму AUTO / MANUAL
+  const setControlMode = useCallback(
+    async (mode: ControlMode) => {
+      return changeSettings({
+        control_mode: mode,
+      });
+    },
+    [changeSettings]
+  );
+
+
+  // Дозвіл / заборона нагрівання
+  const setHeatingEnabled = useCallback(
+    async (enabled: boolean) => {
+      return changeSettings({
+        heating_enabled: enabled,
+      });
+    },
+    [changeSettings]
+  );
+
+
+  // Дозвіл / заборона охолодження
+  const setCoolingEnabled = useCallback(
+    async (enabled: boolean) => {
+      return changeSettings({
+        cooling_enabled: enabled,
+      });
+    },
+    [changeSettings]
+  );
+
+  const clearError = useCallback(() => {
+    setError(null);
+  }, []);
 
   return {
     status,
-
+    heatingPercent,
+    coolingPercent,
     temperatureHistory,
-
-    // Видаємо вже об'єднану історію:
-    // backend + локальні точки OFF
-    controlHistory: displayedControlHistory,
-
+    controlHistory,
     mpcForecast,
-
     historyHours,
-
     loading,
     error,
+    clearError,
 
     refreshStatus,
     refreshHistory,
@@ -388,5 +445,8 @@ export function useClimateControl() {
 
     setSystemEnabled,
     setTargetTemperature,
+    setControlMode,
+    setHeatingEnabled,
+    setCoolingEnabled,
   };
 }

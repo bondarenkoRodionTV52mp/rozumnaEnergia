@@ -333,7 +333,7 @@ services:
 
   # Онопрієнко Дмитро — Smart Energy Relational Warehouse
   relational-warehouse-onopriienko:
-    image: dmytroonopriienkotv51mpkpi/smart-energy-relational-warehouse:v1
+    image: dmytroonopriienkotv51mpkpi/smart-energy-relational-warehouse:v2
     ports:
       - "6024:8080"
     restart: unless-stopped
